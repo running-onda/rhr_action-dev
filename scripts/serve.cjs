@@ -10,6 +10,8 @@ const path = require("path");
 const root = path.join(__dirname, "..");
 const port = Number(process.argv[2] || 8787);
 const mockApiUrl = String(process.env.MOCK_API_URL || "").trim();
+// ENV_FILE=env.test-site.js のように指定すると、/env.js としてそのファイルを配信する（テスト用GASでの確認用）
+const envFile = String(process.env.ENV_FILE || "").trim();
 const mime = {
   ".html": "text/html; charset=utf-8",
   ".js": "text/javascript; charset=utf-8",
@@ -44,6 +46,7 @@ http
   .createServer((req, res) => {
     const urlPath = decodeURIComponent(new URL(req.url, "http://x").pathname);
     let file = path.join(root, urlPath === "/" ? "index.html" : urlPath);
+    if (envFile && urlPath === "/env.js") file = path.join(root, envFile);
     if (!file.startsWith(root)) {
       res.writeHead(403).end();
       return;
@@ -67,6 +70,7 @@ http
   .listen(port, () =>
     console.log(
       `serving ${root} on http://localhost:${port}` +
-        (mockApiUrl ? ` (API → 模擬GAS ${mockApiUrl})` : "")
+        (mockApiUrl ? ` (API → 模擬GAS ${mockApiUrl})` : "") +
+        (envFile ? ` (env.js → ${envFile})` : "")
     )
   );
