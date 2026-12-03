@@ -339,6 +339,68 @@
       border: 1px solid #6b9b7a;
     }
 
+    .save-toast.error {
+      color: #b3261e;
+      background: #fdecea;
+      border: 1px solid #d4846a;
+    }
+
+    .save-toast.progress {
+      color: #4a5568;
+      background: #eef1f6;
+      border: 1px solid #c5cedd;
+    }
+
+    .eval-block-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px 12px;
+      margin-bottom: 8px;
+    }
+
+    .eval-block-head .eval-label {
+      margin: 0;
+      flex: 1 1 auto;
+    }
+
+    .btn-block-save {
+      height: 28px;
+      padding: 0 14px;
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      border-radius: var(--radius);
+      border: 1px solid var(--ink);
+      background: var(--surface);
+      color: var(--ink);
+      cursor: pointer;
+      flex-shrink: 0;
+      transition: background 0.15s, color 0.15s;
+    }
+
+    .btn-block-save:hover {
+      background: var(--ink);
+      color: #fff;
+    }
+
+    .btn-block-save:disabled {
+      opacity: 0.5;
+      cursor: default;
+    }
+
+    .block-save-status {
+      font-size: 11px;
+      font-weight: 700;
+      white-space: nowrap;
+      letter-spacing: 0.02em;
+    }
+
+    .block-save-status.ok { color: #3d7a52; }
+    .block-save-status.error { color: #b3261e; }
+    .block-save-status.progress { color: var(--ink-muted); }
+    .block-save-status.muted { color: var(--ink-muted); }
+
     .save-status {
       font-size: 12px;
       font-weight: 700;
@@ -1015,6 +1077,114 @@
     .supervisor-block.is-supervisor-2 { --chip-color: #7a8f6b; }
     .eval-self { --chip-color: #6b9b7a; }
 
+    .score-compare-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px 12px;
+      flex-wrap: wrap;
+      margin-bottom: 12px;
+    }
+
+    .score-compare-head .score-compare-title {
+      margin: 0;
+    }
+
+    .latest-saved {
+      margin-top: 14px;
+      padding-top: 12px;
+      border-top: 1px dashed var(--line);
+    }
+
+    .latest-saved-title {
+      margin: 0 0 10px;
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      color: var(--ink-secondary);
+    }
+
+    .latest-saved-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 10px;
+    }
+
+    .latest-entry {
+      padding: 10px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--line);
+      background: var(--bg);
+    }
+
+    .latest-entry.is-conflict {
+      border-color: #d4a72c;
+      background: #fdf8e6;
+    }
+
+    .latest-entry-head {
+      display: flex;
+      align-items: baseline;
+      gap: 8px;
+      margin-bottom: 6px;
+    }
+
+    .latest-role {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--ink-secondary);
+    }
+
+    .latest-role small {
+      margin-left: 6px;
+      font-size: 10px;
+      font-weight: 500;
+      color: var(--ink-muted);
+    }
+
+    .latest-score {
+      font-size: 16px;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+      color: var(--ink);
+    }
+
+    .latest-at {
+      margin-left: auto;
+      font-size: 10px;
+      color: var(--ink-muted);
+      white-space: nowrap;
+    }
+
+    .latest-comment {
+      font-size: 13px;
+      line-height: 1.7;
+      color: var(--ink);
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    .latest-empty {
+      color: var(--ink-muted);
+      font-size: 12px;
+    }
+
+    .latest-note {
+      margin: 8px 0 0;
+      font-size: 11px;
+      line-height: 1.5;
+      color: var(--ink-secondary);
+    }
+
+    .latest-note.is-conflict {
+      color: #8a5a00;
+      font-weight: 600;
+    }
+
+    .save-status.pending {
+      color: #b06a00;
+    }
+
     .assess-actions {
       display: flex;
       align-items: center;
@@ -1544,11 +1714,169 @@
       return `${d.category}::${d.item}`;
     }
 
-    function showToast(msg) {
+    function showToast(msg, type = "success", sticky = false) {
       saveToast.textContent = msg;
       saveToast.classList.add("visible");
+      saveToast.classList.toggle("error", type === "error");
+      saveToast.classList.toggle("progress", type === "progress");
       clearTimeout(showToast._t);
-      saveToast._t = setTimeout(() => saveToast.classList.remove("visible"), 3500);
+      if (!sticky) {
+        showToast._t = setTimeout(() => saveToast.classList.remove("visible"), 3500);
+      }
+    }
+
+    // ---------------------------------------------------------------
+    // 差分保存の基盤:
+    // baseline = 「最後にサーバーと同期した状態」を行（評価者×項目）単位で保持。
+    // 保存時は baseline と異なる行だけを送信する。
+    // ---------------------------------------------------------------
+    let baseline = new Map(); // rowKey -> { rating, comment, name }
+
+    function rowKeyOf(key, role, sidx) {
+      return `${key}||${role}||${sidx}`;
+    }
+
+    /** assessments[key] 形式のデータを行単位のスナップショットに変換 */
+    function snapshotRows(key, data) {
+      const rows = [{
+        key,
+        role: "employee",
+        sidx: 0,
+        rating: Number(data.selfRating ?? data.rating ?? 0) || 0,
+        comment: String(data.selfComment ?? data.comment ?? ""),
+        name: ""
+      }];
+      (Array.isArray(data.supervisors) ? data.supervisors : []).forEach((s, i) => {
+        rows.push({
+          key,
+          role: "manager",
+          sidx: i,
+          rating: Number(s?.rating || 0) || 0,
+          comment: String(s?.comment || ""),
+          name: String(s?.name || "")
+        });
+      });
+      return rows;
+    }
+
+    function rebuildBaseline() {
+      baseline = new Map();
+      Object.keys(assessments).forEach(key => {
+        snapshotRows(key, assessments[key] || {}).forEach(r => {
+          baseline.set(rowKeyOf(key, r.role, r.sidx), { rating: r.rating, comment: r.comment, name: r.name });
+        });
+      });
+    }
+
+    function rowIsDirty(rowKey, cur) {
+      const base = baseline.get(rowKey);
+      if (!base) {
+        return cur.rating > 0 || cur.comment.trim() !== "" || cur.name.trim() !== "";
+      }
+      // コメントは前後の空白・改行の違いだけでは「変更」とみなさない（画面側は trim して保持するため）
+      return base.rating !== cur.rating || base.comment.trim() !== cur.comment.trim() || base.name.trim() !== cur.name.trim();
+    }
+
+    /**
+     * baseline と異なる行だけをAPI送信用の行に変換する。
+     * filter(row) を渡すと特定の評価者ブロックだけに絞れる。
+     * 入力済みだった行が空欄になった場合のみ clear:1 を付け、
+     * それ以外の空欄行は送信しない（他者データの空欄上書き防止）。
+     */
+    function collectDirtyRows(filter) {
+      const out = [];
+      for (const key of Object.keys(dataIndexByKey)) {
+        const d = dataIndexByKey[key];
+        if (!d) continue;
+        const data = assessments[key] || {};
+        const curRows = snapshotRows(key, data);
+        const curManagerCount = curRows.filter(r => r.role === "manager").length;
+
+        curRows.forEach(r => {
+          if (filter && !filter(r)) return;
+          const rk = rowKeyOf(key, r.role, r.sidx);
+          if (!rowIsDirty(rk, r)) return;
+          const base = baseline.get(rk);
+          const isEmpty = !(r.rating > 0) && !r.comment.trim();
+          const hadContent = Boolean(base && (base.rating > 0 || base.comment.trim()));
+          // 点数・コメントが空で名前だけの行（「上司を追加」で増えた枠など）:
+          // 名前だけを保存して枠を残す。GAS 側は、既に点数・コメントがある行を空欄で上書きしない。
+          // （競合チェックは付けない。名前だけの行は他の人の評価を変えないため）
+          if (isEmpty && !hadContent) {
+            if (r.role !== "manager" || !r.name.trim()) return;
+            out.push({
+              itemKey: key,
+              category: d.category,
+              middle: d.middle,
+              item: d.item,
+              evaluatorRole: r.role,
+              supervisorIndex: r.sidx,
+              supervisorName: r.name,
+              rating: 0,
+              comment: ""
+            });
+            return;
+          }
+          const row = {
+            itemKey: key,
+            category: d.category,
+            middle: d.middle,
+            item: d.item,
+            evaluatorRole: r.role,
+            supervisorIndex: r.sidx,
+            supervisorName: r.name,
+            rating: r.rating,
+            comment: r.comment,
+            // 読み込み時点の値。GAS 側でいまの値と比べ、他の画面が先に保存していれば上書きしない
+            hasBase: 1,
+            baseRating: base ? base.rating : 0,
+            baseComment: base ? base.comment : ""
+          };
+          if (isEmpty && hadContent) row.clear = 1;
+          // 名前だけ変わった行は、点数・コメントを送り直さず名前の列だけ更新する
+          if (base && base.rating === r.rating && base.comment.trim() === r.comment.trim()) row.nameOnly = 1;
+          out.push(row);
+        });
+
+        // 削除された上司スロット: baseline にはあるが現在は存在しない → クリア行を送る
+        if (!filter) {
+          for (const [rk, base] of baseline) {
+            const prefix = `${key}||manager||`;
+            if (!rk.startsWith(prefix)) continue;
+            const sidx = Number(rk.slice(prefix.length));
+            if (sidx < curManagerCount) continue;
+            if (!(base.rating > 0 || base.comment.trim() || base.name.trim())) continue;
+            out.push({
+              itemKey: key,
+              category: d.category,
+              middle: d.middle,
+              item: d.item,
+              evaluatorRole: "manager",
+              supervisorIndex: sidx,
+              supervisorName: "",
+              rating: 0,
+              comment: "",
+              clear: 1,
+              hasBase: 1,
+              baseRating: base.rating,
+              baseComment: base.comment
+            });
+          }
+        }
+      }
+      return out;
+    }
+
+    /** 保存成功後、送信した行を baseline に反映する */
+    function applyBaselineAfterSave(rows) {
+      rows.forEach(r => {
+        const rk = rowKeyOf(r.itemKey, r.evaluatorRole, r.supervisorIndex);
+        baseline.set(rk, {
+          rating: Number(r.rating || 0) || 0,
+          comment: String(r.comment || ""),
+          name: String(r.supervisorName || "")
+        });
+      });
     }
 
     function formatSavedAt(iso) {
@@ -1582,6 +1910,55 @@
       }
       el.className = "save-status saved";
       el.textContent = text;
+    }
+
+    /** この項目に未保存の変更があるか（自分の画面で変更し、まだ保存していない欄） */
+    function itemHasUnsavedChanges(key) {
+      if (!(roomId && apiEnabled)) return false;
+      return collectDirtyRows(r => r.key === key).length > 0 ||
+        collectDirtyRowsForRemoved(key).length > 0;
+    }
+
+    function collectDirtyRowsForRemoved(key) {
+      const data = assessments[key] || {};
+      const count = Array.isArray(data.supervisors) ? data.supervisors.length : 0;
+      const out = [];
+      for (const [rk, base] of baseline) {
+        const prefix = `${key}||manager||`;
+        if (!rk.startsWith(prefix)) continue;
+        if (Number(rk.slice(prefix.length)) < count) continue;
+        if (base.rating > 0 || base.comment.trim()) out.push(rk);
+      }
+      return out;
+    }
+
+    /** 項目ブロック下部の状態表示: 未保存の変更あり／保存済（時刻）／未保存 */
+    function refreshBlockStatus(block, key) {
+      const actions = block?.querySelector(".assess-actions");
+      if (!actions) return;
+      let el = actions.querySelector(".save-status");
+      if (!el) {
+        el = document.createElement("span");
+        actions.insertBefore(el, actions.firstChild);
+      }
+      if (itemHasUnsavedChanges(key)) {
+        el.className = "save-status pending";
+        el.textContent = "未保存の変更あり";
+        return;
+      }
+      const iso = assessments[key]?.updatedAt;
+      if (iso) {
+        const when = formatSavedAt(iso);
+        el.className = "save-status saved";
+        el.textContent = `保存済${when ? `（${when}）` : ""}`;
+      } else {
+        el.className = "save-status unsaved";
+        el.textContent = "未保存";
+      }
+    }
+
+    function blockForKey(key) {
+      return itemsEl.querySelector(`.self-assess[data-assess-key="${CSS.escape(key)}"]`);
     }
 
     grades.forEach((g, i) => {
@@ -1870,40 +2247,6 @@
       return [{ name: defaultManager, rating: 0, comment: "" }];
     }
 
-    function buildSaveRows(key, d, data) {
-      const rows = [];
-      rows.push({
-        itemKey: key,
-        category: d.category,
-        middle: d.middle,
-        item: d.item,
-        evaluatorRole: "employee",
-        supervisorIndex: 0,
-        supervisorName: "",
-        rating: Number(data.selfRating || 0),
-        comment: data.selfComment || ""
-      });
-      (data.supervisors || []).forEach((sup, i) => {
-        rows.push({
-          itemKey: key,
-          category: d.category,
-          middle: d.middle,
-          item: d.item,
-          evaluatorRole: "manager",
-          supervisorIndex: i,
-          supervisorName: sup.name || "",
-          rating: Number(sup.rating || 0),
-          comment: sup.comment || ""
-        });
-      });
-      return rows;
-    }
-
-    async function reloadAssessmentsFromApi() {
-      const res = await getAssessment(roomId);
-      roomMeta = res.room || roomMeta;
-      assessments = res.assessments || {};
-    }
 
     function formatScoreDisplay(v) {
       const n = Number(v || 0);
@@ -1925,7 +2268,61 @@
 
     const REMOVE_SUPERVISOR_ICON = `<svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" d="M4.5 4.5l7 7m0-7l-7 7"/></svg>`;
 
-    function renderScoreComparePanel(selfRating, supervisors) {
+    // 「最新の評価を表示」で取得した、各評価者の保存済み内容（項目ごと）
+    // latestByKey[key] = { fetchedAt, remote, conflictRowKeys: Set }
+    const latestByKey = {};
+
+    function renderLatestSaved(key, supervisorsLocal) {
+      const latest = latestByKey[key];
+      if (!latest) return "";
+      const remote = latest.remote || {};
+      const local = assessments[key] || {};
+      const entries = [];
+      const push = (rk, roleLabel, name, rating, comment, at, localCur) => {
+        const conflicted = latest.conflictRowKeys?.has(rk);
+        const dirty = localCur && rowIsDirty(rk, localCur) &&
+          (localCur.rating !== rating || localCur.comment.trim() !== String(comment || "").trim());
+        let note = "";
+        if (conflicted) {
+          note = `<p class="latest-note is-conflict">他の画面で先に保存されていたため、あなたの入力は保存していません（入力は残っています）。内容を確認し、もう一度「すべてを保存する」を押すと、あなたの入力で上書きします。</p>`;
+        } else if (dirty) {
+          note = `<p class="latest-note">あなたの画面には、この欄の未保存の入力があります。</p>`;
+        }
+        entries.push(`
+          <div class="latest-entry${conflicted ? " is-conflict" : ""}">
+            <div class="latest-entry-head">
+              <span class="latest-role">${escapeHtml(roleLabel)}${name ? `<small>${escapeHtml(name)}</small>` : ""}</span>
+              <span class="latest-score">${formatScoreDisplay(rating)}</span>
+              <span class="latest-at">${at ? `保存 ${escapeHtml(formatSavedAt(at))}` : "未保存"}</span>
+            </div>
+            <div class="latest-comment">${comment ? escapeHtml(comment) : `<span class="latest-empty">コメントなし</span>`}</div>
+            ${note}
+          </div>`);
+      };
+      const selfLocal = {
+        rating: Number(local.selfRating ?? 0) || 0,
+        comment: String(local.selfComment ?? ""),
+        name: ""
+      };
+      push(rowKeyOf(key, "employee", 0), "部下（本人）", userNameInput.value.trim(),
+        Number(remote.selfRating || 0), String(remote.selfComment || ""), remote.selfUpdatedAt || (remote.selfRating || remote.selfComment ? remote.updatedAt : ""), selfLocal);
+      const remoteSups = Array.isArray(remote.supervisors) ? remote.supervisors : [];
+      const n = Math.max(remoteSups.length, (supervisorsLocal || []).length);
+      for (let i = 0; i < n; i++) {
+        const rs = remoteSups[i] || { name: "", rating: 0, comment: "" };
+        const ls = (local.supervisors || [])[i];
+        const localCur = ls ? { rating: Number(ls.rating || 0) || 0, comment: String(ls.comment || ""), name: String(ls.name || "") } : null;
+        push(rowKeyOf(key, "manager", i), `上司${i + 1}`, rs.name || ls?.name || "",
+          Number(rs.rating || 0), String(rs.comment || ""), rs.updatedAt || "", localCur);
+      }
+      return `
+        <div class="latest-saved" data-latest-saved>
+          <p class="latest-saved-title">保存済みの最新の評価（${escapeHtml(formatSavedAt(latest.fetchedAt))} 取得）</p>
+          <div class="latest-saved-grid">${entries.join("")}</div>
+        </div>`;
+    }
+
+    function renderScoreComparePanel(selfRating, supervisors, key) {
       const selfVal = Number(selfRating || 0);
       const sups = supervisors || [];
       const finalAvg = avgSupervisorRatings(sups);
@@ -1943,9 +2340,13 @@
           </div>`;
       }).join("");
 
+      const canFetch = Boolean(roomId && apiEnabled && key);
       return `
         <div class="score-compare-panel" data-score-compare>
-          <p class="score-compare-title">評価の比較（話し合い用）</p>
+          <div class="score-compare-head">
+            <p class="score-compare-title">評価の比較（話し合い用）</p>
+            ${canFetch ? `<button type="button" class="btn-block-save btn-show-latest" data-show-latest="${escapeHtml(key)}">最新の評価を表示</button>` : ""}
+          </div>
           <div class="score-compare-grid">
             <div class="score-chip score-chip-self">
               <span class="score-chip-role">部下（本人）<br><small>${escapeHtml(selfName)}</small></span>
@@ -1959,6 +2360,7 @@
               <div class="score-chip-bar"><div class="score-chip-bar-fill" style="width:${finalAvg ? (finalAvg / 5 * 100) : 0}%;background:var(--gold)"></div></div>
             </div>
           </div>
+          ${key ? renderLatestSaved(key, sups) : ""}
           <p class="score-compare-hint">本人と各上司の評価差を確認し、最終査定裁量者（上司評価平均）を基準に調整してください。</p>
         </div>`;
     }
@@ -1967,7 +2369,7 @@
       const panel = block.querySelector("[data-score-compare]");
       if (!panel) return;
       const data = readAssessFromBlock(block);
-      panel.outerHTML = renderScoreComparePanel(data.selfRating, data.supervisors);
+      panel.outerHTML = renderScoreComparePanel(data.selfRating, data.supervisors, block.dataset.assessKey);
     }
 
     function renderSupervisorBlock(sup, index) {
@@ -1994,7 +2396,7 @@
 
       return `
         <div class="self-assess" data-assess-key="${escapeHtml(key)}">
-          ${renderScoreComparePanel(selfRating, supervisors)}
+          ${renderScoreComparePanel(selfRating, supervisors, key)}
           <div class="eval-block eval-self">
             <label class="eval-label">本人評価・コメント</label>
             <div class="rating-dots-wrap">
@@ -2051,6 +2453,7 @@
       const data = readAssessFromBlock(block);
       assessments[key] = { ...(assessments[key] || {}), ...data };
       updateScoreComparePanel(block);
+      refreshBlockStatus(block, key);
     }
 
     function addSupervisorToAllWithNames() {
@@ -2096,84 +2499,171 @@
       });
     }
 
-    function bindAssessmentEvents() {
-      itemsEl.querySelectorAll(".self-assess[data-assess-key]").forEach(block => {
-        const key = block.dataset.assessKey;
-        updateScoreComparePanel(block);
+    function bindBlockEvents(block) {
+      const key = block.dataset.assessKey;
+      updateScoreComparePanel(block);
 
-        block.querySelectorAll(".rating-dots").forEach(dotsEl => {
-          dotsEl.querySelectorAll(".rating-dot").forEach(btn => {
-            btn.addEventListener("click", () => {
-              const v = Number(btn.dataset.rating);
-              dotsEl.querySelectorAll(".rating-dot").forEach(b => {
-                b.classList.toggle("active", Number(b.dataset.rating) === v);
-              });
-              syncBlockToAssessments(key, block);
-            });
-          });
-        });
-
-        block.querySelector(".self-comment")?.addEventListener("input", () => {
-          syncBlockToAssessments(key, block);
-        });
-
-        block.querySelectorAll(".supervisor-comment, .supervisor-name").forEach(el => {
-          el.addEventListener("input", () => syncBlockToAssessments(key, block));
-        });
-
-        block.querySelectorAll(".supervisor-block .rating-dots").forEach(dotsEl => {
-          dotsEl.querySelectorAll(".rating-dot").forEach(btn => {
-            btn.addEventListener("click", () => {
-              syncBlockToAssessments(key, block);
-            });
-          });
-        });
-
-        block.querySelectorAll(".btn-remove-supervisor").forEach(btn => {
+      block.querySelectorAll(".rating-dots").forEach(dotsEl => {
+        dotsEl.querySelectorAll(".rating-dot").forEach(btn => {
           btn.addEventListener("click", () => {
-            const row = btn.closest(".supervisor-block");
-            const idx = Number(row?.dataset.supervisorIndex);
-            const current = readAssessFromBlock(block);
-            if (current.supervisors.length <= 1) return;
-            current.supervisors.splice(idx, 1);
-            assessments[key] = { ...(assessments[key] || {}), ...current };
-            saveAssessmentsLocal();
-            renderAndBind();
+            const v = Number(btn.dataset.rating);
+            dotsEl.querySelectorAll(".rating-dot").forEach(b => {
+              b.classList.toggle("active", Number(b.dataset.rating) === v);
+            });
+            syncBlockToAssessments(key, block);
           });
+        });
+      });
+
+      block.querySelector(".self-comment")?.addEventListener("input", () => {
+        syncBlockToAssessments(key, block);
+      });
+
+      block.querySelectorAll(".supervisor-comment, .supervisor-name").forEach(el => {
+        el.addEventListener("input", () => syncBlockToAssessments(key, block));
+      });
+
+      block.querySelectorAll(".btn-remove-supervisor").forEach(btn => {
+        btn.addEventListener("click", () => {
+          const row = btn.closest(".supervisor-block");
+          const idx = Number(row?.dataset.supervisorIndex);
+          const current = readAssessFromBlock(block);
+          if (current.supervisors.length <= 1) return;
+          // 保存済みの評価がある上司欄（またはそれより後ろの欄）は削除しない。
+          // 削除すると後ろの上司の番号がずれ、他の評価者の保存内容を消してしまうため。
+          for (let i = idx; i < current.supervisors.length; i++) {
+            const b = baseline.get(rowKeyOf(key, "manager", i));
+            if (b && (b.rating > 0 || b.comment.trim())) {
+              alert("保存済みの評価がある上司欄があるため、削除できません。\n（他の評価者の保存内容を守るため）");
+              return;
+            }
+          }
+          current.supervisors.splice(idx, 1);
+          assessments[key] = { ...(assessments[key] || {}), ...current };
+          if (!roomId) saveAssessmentsLocal();
+          renderAndBind();
         });
       });
     }
 
+    function bindAssessmentEvents() {
+      itemsEl.querySelectorAll(".self-assess[data-assess-key]").forEach(block => bindBlockEvents(block));
+    }
+
+    let saveInProgress = false;
+
+    function setSaveButtonBusy(busy) {
+      if (!saveAllBtn) return;
+      saveAllBtn.disabled = busy;
+      saveAllBtn.textContent = busy ? "保存中…" : "すべてを保存する";
+    }
+
+    /** 自分が保存した欄は、表示中の「保存済みの最新の評価」にも反映し、競合の表示を消す */
+    function reflectSavedRowsInLatest(savedRows, savedAt) {
+      savedRows.forEach(r => {
+        const latest = latestByKey[r.itemKey];
+        if (!latest) return;
+        latest.conflictRowKeys?.delete(rowKeyOf(r.itemKey, r.evaluatorRole, r.supervisorIndex));
+        const remote = { ...(latest.remote || {}) };
+        const cleared = Boolean(r.clear);
+        if (r.evaluatorRole === "employee") {
+          remote.selfRating = cleared ? 0 : r.rating;
+          remote.selfComment = cleared ? "" : r.comment;
+          remote.selfUpdatedAt = savedAt;
+        } else {
+          const sups = Array.isArray(remote.supervisors) ? remote.supervisors.map(x => ({ ...x })) : [];
+          while (sups.length <= r.supervisorIndex) sups.push({ name: "", rating: 0, comment: "" });
+          const prev = sups[r.supervisorIndex];
+          sups[r.supervisorIndex] = r.nameOnly
+            ? { ...prev, name: r.supervisorName }
+            : { name: r.supervisorName, rating: cleared ? 0 : r.rating, comment: cleared ? "" : r.comment, updatedAt: savedAt };
+          remote.supervisors = sups;
+        }
+        latest.remote = remote;
+      });
+      new Set(savedRows.map(r => r.itemKey)).forEach(k => {
+        const block = blockForKey(k);
+        if (block && latestByKey[k]) updateScoreComparePanel(block);
+      });
+    }
+
+    function shortError(err) {
+      const msg = String(err?.message || err || "");
+      if (/TIMEOUT/.test(msg)) return "通信がタイムアウトしました";
+      if (/Failed to fetch|NetworkError|API_HTTP_|LOAD_FAILED/.test(msg)) return "通信に失敗しました";
+      return msg.split("\n")[0].slice(0, 80);
+    }
+
     function saveAllAssessments() {
       const doSaveAll = async () => {
+        if (saveInProgress) return;
         flushVisibleBlocksToAssessments();
         const name = userNameInput.value.trim();
         const now = new Date().toISOString();
         const allKeys = Object.keys(dataIndexByKey);
 
-        // GASバッチ保存（roomあり & API設定あり）
+        // GASバッチ保存（roomあり & API設定あり）: 自分の画面で変更した欄だけを送信する
         if (roomId && apiEnabled) {
-          showLoading("すべて保存しています…\n完了までお待ちください");
+          const rows = collectDirtyRows();
+          if (!rows.length) {
+            showToast("変更はありません（すべて保存済み）");
+            return;
+          }
+
+          saveInProgress = true;
+          setSaveButtonBusy(true);
+          showToast(`保存中…（変更 ${rows.length} 件）`, "progress", true);
           try {
-            const rows = [];
-            for (const key of allKeys) {
-              const d = dataIndexByKey[key];
-              if (!d) continue;
-              const data = assessments[key] || {};
-              rows.push(...buildSaveRows(key, d, data));
-              assessments[key] = { ...(assessments[key] || {}), ...data, userName: name, myGrade: getMyGradeStorageValue(), updatedAt: now };
-            }
-
-            itemsEl.querySelectorAll(".self-assess[data-assess-key]").forEach(block => {
-              markBlockSaved(block, now);
+            const res = await saveAssessmentBatch(roomId, rows);
+            const conflicts = Array.isArray(res?.conflicts) ? res.conflicts : [];
+            const conflictRowKeys = new Set(
+              conflicts.map(c => rowKeyOf(c.itemKey, c.evaluatorRole, Number(c.supervisorIndex)))
+            );
+            const savedRows = rows.filter(
+              r => !conflictRowKeys.has(rowKeyOf(r.itemKey, r.evaluatorRole, r.supervisorIndex))
+            );
+            applyBaselineAfterSave(savedRows);
+            const savedAt = res?.updatedAt || now;
+            new Set(savedRows.map(r => r.itemKey)).forEach(k => {
+              assessments[k] = { ...(assessments[k] || {}), updatedAt: savedAt };
             });
+            reflectSavedRowsInLatest(savedRows, savedAt);
 
-            await saveAssessmentBatch(roomId, rows);
-            await reloadAssessmentsFromApi();
-            renderAndBind();
-            showToast("保存済（すべて）");
+            if (conflicts.length) {
+              // 他の画面が先に保存していた欄: 上書きせず、保存済みの最新内容をその項目に表示する
+              const byKey = new Map();
+              conflicts.forEach(c => {
+                if (!byKey.has(c.itemKey)) byKey.set(c.itemKey, new Set());
+                byKey.get(c.itemKey).add(rowKeyOf(c.itemKey, c.evaluatorRole, Number(c.supervisorIndex)));
+              });
+              try {
+                const latest = await getAssessment(roomId);
+                byKey.forEach((rks, k) => applyLatestForItem(k, latest.assessments?.[k] || {}, rks));
+              } catch {
+                // 取得に失敗しても、入力は残っている。「最新の評価を表示」で再取得できる
+              }
+              showToast(
+                `${savedRows.length ? `保存しました（${savedRows.length} 件）。` : ""}${conflicts.length} 件は他の画面で先に保存されていたため、上書きしていません（入力は残っています）。該当の項目で内容を確認してください。`,
+                "error",
+                true
+              );
+            } else {
+              showToast(`保存済み（${formatSavedAt(savedAt)}・変更 ${savedRows.length} 件）`);
+            }
+            new Set(rows.map(r => r.itemKey)).forEach(k => {
+              const block = blockForKey(k);
+              if (block) refreshBlockStatus(block, k);
+            });
+          } catch (err) {
+            // 失敗しても入力内容は画面と assessments にそのまま残る（baseline も更新しないので再試行できる）
+            showToast(
+              `保存に失敗しました（${shortError(err)}）。入力内容は画面に残っています。もう一度「すべてを保存する」を押してください。`,
+              "error",
+              true
+            );
           } finally {
-            hideLoading();
+            saveInProgress = false;
+            setSaveButtonBusy(false);
           }
           return;
         }
@@ -2189,8 +2679,231 @@
         saveAssessmentsLocal();
         showToast("保存済（すべて）");
       };
-      doSaveAll().catch(err => alert("一括保存に失敗しました: " + (err?.message || String(err))));
+      doSaveAll().catch(err => showToast(`保存に失敗しました（${shortError(err)}）`, "error", true));
     }
+
+    // ---------------------------------------------------------------
+    // 他の評価者が保存した内容の取り込み（「最新の評価を表示」ボタン・手動）
+    // - 自分が編集中（baseline と差分あり）の欄は書き換えない（書きかけを残す）。
+    // - フォーカス中の入力欄は書き換えない。スクロール位置は維持する。
+    // ---------------------------------------------------------------
+    const pendingRefreshKeys = new Set(); // フォーカス中で再描画を保留した項目
+
+    function setDotsValue(dotsEl, value) {
+      if (!dotsEl) return;
+      dotsEl.querySelectorAll(".rating-dot").forEach(b => {
+        b.classList.toggle("active", Number(b.dataset.rating) === Number(value));
+      });
+    }
+
+    /** 1項目分のローカル/リモートデータをマージ（編集中のローカル値を優先） */
+    function mergeRemoteItem(key, localData, remoteData) {
+      let changed = false;
+      const out = { ...localData };
+
+      const selfRk = rowKeyOf(key, "employee", 0);
+      const localSelf = {
+        rating: Number(localData.selfRating ?? localData.rating ?? 0) || 0,
+        comment: String(localData.selfComment ?? localData.comment ?? ""),
+        name: ""
+      };
+      const remoteSelf = {
+        rating: Number(remoteData.selfRating || 0) || 0,
+        comment: String(remoteData.selfComment || ""),
+        name: ""
+      };
+      if (!rowIsDirty(selfRk, localSelf)) {
+        if (localSelf.rating !== remoteSelf.rating || localSelf.comment !== remoteSelf.comment) {
+          out.selfRating = remoteSelf.rating;
+          out.selfComment = remoteSelf.comment;
+          changed = true;
+        }
+        baseline.set(selfRk, remoteSelf);
+      }
+
+      const normSup = s => ({
+        name: String(s?.name || ""),
+        rating: Number(s?.rating || 0) || 0,
+        comment: String(s?.comment || "")
+      });
+      const localSups = Array.isArray(localData.supervisors) ? localData.supervisors.map(normSup) : [];
+      const remoteSups = Array.isArray(remoteData.supervisors) ? remoteData.supervisors.map(normSup) : [];
+      const mergedSups = [];
+      const maxLen = Math.max(localSups.length, remoteSups.length);
+      for (let i = 0; i < maxLen; i++) {
+        const rk = rowKeyOf(key, "manager", i);
+        const loc = localSups[i];
+        const rem = remoteSups[i];
+        if (loc === undefined) {
+          // ローカルに無いスロット: 削除保留中なら維持、純粋なリモート追加なら採用
+          if (baseline.has(rk)) continue;
+          if (rem) {
+            mergedSups.push(rem);
+            baseline.set(rk, rem);
+            changed = true;
+          }
+          continue;
+        }
+        if (rem === undefined) {
+          mergedSups.push(loc);
+          continue;
+        }
+        if (rowIsDirty(rk, loc)) {
+          const locNameOnly = !(loc.rating > 0) && !loc.comment.trim();
+          const remHasContent = rem.rating > 0 || Boolean(rem.comment.trim());
+          if (locNameOnly && remHasContent) {
+            // ローカルは名前のみ（点数・コメント未入力）でリモートに実データがある
+            // → 他者の保存済み評価を優先して反映する
+            mergedSups.push(rem);
+            baseline.set(rk, rem);
+            changed = true;
+          } else {
+            // 自分が編集中の欄はローカル優先（保存時に反映される）
+            mergedSups.push(loc);
+          }
+          continue;
+        }
+        if (loc.rating !== rem.rating || loc.comment !== rem.comment || loc.name !== rem.name) changed = true;
+        mergedSups.push(rem);
+        baseline.set(rk, rem);
+      }
+      if (maxLen > 0) out.supervisors = mergedSups;
+
+      const remoteUpdatedAt = String(remoteData.updatedAt || "");
+      if (remoteUpdatedAt && remoteUpdatedAt !== String(localData.updatedAt || "")) {
+        out.updatedAt = remoteUpdatedAt;
+        changed = true;
+      }
+      return { changed, data: out };
+    }
+
+    /** 編集中ブロック向け: フォーカス中の欄以外を状態に合わせて更新。構造一致なら true */
+    function updateBlockFieldsInPlace(block, key) {
+      const data = assessments[key] || {};
+      const active = document.activeElement;
+
+      setDotsValue(block.querySelector(".eval-self .rating-dots"), Number(data.selfRating || 0));
+      const selfTa = block.querySelector(".self-comment");
+      const selfComment = String(data.selfComment || "");
+      if (selfTa && selfTa !== active && selfTa.value !== selfComment) selfTa.value = selfComment;
+
+      const sups = Array.isArray(data.supervisors) ? data.supervisors : [];
+      const supBlocks = [...block.querySelectorAll(".supervisor-block")];
+      const structureOk = supBlocks.length === sups.length;
+      supBlocks.forEach((el, i) => {
+        const s = sups[i] || {};
+        setDotsValue(el.querySelector(".rating-dots"), Number(s.rating || 0));
+        const nameIn = el.querySelector(".supervisor-name");
+        if (nameIn && nameIn !== active && nameIn.value !== String(s.name || "")) nameIn.value = String(s.name || "");
+        const ta = el.querySelector(".supervisor-comment");
+        if (ta && ta !== active && ta.value !== String(s.comment || "")) ta.value = String(s.comment || "");
+      });
+
+      updateScoreComparePanel(block);
+      if (data.updatedAt) markBlockSaved(block, data.updatedAt);
+      return structureOk;
+    }
+
+    /** 指定項目のブロックを最新状態で再描画（編集中なら欄単位の更新に切替） */
+    function refreshBlockFromState(key) {
+      const block = itemsEl.querySelector(`.self-assess[data-assess-key="${CSS.escape(key)}"]`);
+      if (!block) return;
+
+      if (block.contains(document.activeElement)) {
+        const ok = updateBlockFieldsInPlace(block, key);
+        if (!ok) pendingRefreshKeys.add(key);
+        return;
+      }
+
+      const html = renderSelfAssess(key, assessments[key] || {});
+      const tmp = document.createElement("template");
+      tmp.innerHTML = html.trim();
+      const fresh = tmp.content.firstElementChild;
+      if (!fresh) return;
+      block.replaceWith(fresh);
+      bindBlockEvents(fresh);
+      pendingRefreshKeys.delete(key);
+    }
+
+    /**
+     * 1項目分の最新の保存内容を画面に取り込む。
+     * - 自分が変更していない欄 → 最新の保存内容に更新
+     * - 自分が変更中の欄 → 書きかけを残し、保存済みの内容は比較パネルに表示する。
+     *   内容を見た上での保存になるので、次の保存ではこの最新値を前提（base）にする。
+     */
+    function applyLatestForItem(key, remote, conflictRowKeys) {
+      if (!dataIndexByKey[key]) return;
+      const block = blockForKey(key);
+      if (block) syncBlockToAssessments(key, block);
+
+      const merged = mergeRemoteItem(key, assessments[key] || {}, remote || {});
+      assessments[key] = merged.data;
+
+      // 自分が変更中の欄: 最新の保存内容を確認済みとして base を更新
+      const ack = (rk, v) => baseline.set(rk, {
+        rating: Number(v?.rating || 0) || 0,
+        comment: String(v?.comment || ""),
+        name: String(v?.name || "")
+      });
+      ack(rowKeyOf(key, "employee", 0), { rating: remote?.selfRating, comment: remote?.selfComment, name: "" });
+      (Array.isArray(remote?.supervisors) ? remote.supervisors : []).forEach((s, i) => {
+        const rk = rowKeyOf(key, "manager", i);
+        const cur = baseline.get(rk);
+        ack(rk, { rating: s?.rating, comment: s?.comment, name: cur ? cur.name : s?.name });
+      });
+
+      latestByKey[key] = {
+        fetchedAt: new Date().toISOString(),
+        remote: remote || {},
+        conflictRowKeys: conflictRowKeys || new Set()
+      };
+
+      if (!block) return;
+      const topBefore = block.getBoundingClientRect().top;
+      const ok = updateBlockFieldsInPlace(block, key);
+      let target = block;
+      if (!ok) {
+        // 上司欄の数が変わった場合だけブロックを描き直す（入力値は assessments から復元）
+        const tmp = document.createElement("template");
+        tmp.innerHTML = renderSelfAssess(key, assessments[key] || {}).trim();
+        const fresh = tmp.content.firstElementChild;
+        if (fresh) {
+          block.replaceWith(fresh);
+          bindBlockEvents(fresh);
+          target = fresh;
+        }
+      }
+      updateScoreComparePanel(target);
+      refreshBlockStatus(target, key);
+      // 表示位置を保つ（見ている項目がずれないように）
+      const diff = target.getBoundingClientRect().top - topBefore;
+      if (Math.abs(diff) > 1) window.scrollBy(0, diff);
+    }
+
+    async function showLatestForItem(key, btn) {
+      if (!(roomId && apiEnabled)) return;
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "取得中…";
+      }
+      try {
+        const res = await getAssessment(roomId);
+        roomMeta = res.room || roomMeta;
+        applyLatestForItem(key, res.assessments?.[key] || {}, latestByKey[key]?.conflictRowKeys);
+      } catch (err) {
+        showToast(`最新の評価を取得できませんでした（${shortError(err)}）。もう一度お試しください。`, "error");
+        if (btn && btn.isConnected) {
+          btn.disabled = false;
+          btn.textContent = "最新の評価を表示";
+        }
+      }
+    }
+
+    itemsEl.addEventListener("click", e => {
+      const btn = e.target.closest("[data-show-latest]");
+      if (!btn) return;
+      showLatestForItem(btn.dataset.showLatest, btn);
+    });
 
     let stickyHeaderObservers = [];
 
@@ -2210,6 +2923,7 @@
     }
 
     function renderAndBind() {
+      pendingRefreshKeys.clear();
       render();
       bindAssessmentEvents();
       bindStickyMajorHeaders();
@@ -2248,6 +2962,7 @@
           const res = await getAssessment(roomId);
           roomMeta = res.room || null;
           assessments = res.assessments || {};
+          rebuildBaseline();
           if (roomMeta) {
             userNameInput.value = roomMeta.employeeName || "";
             userNameInput.disabled = true;
@@ -2256,11 +2971,13 @@
         } catch (e) {
           alert("評価データの読み込みに失敗しました: " + (e?.message || String(e)));
           assessments = {};
+          rebuildBaseline();
         } finally {
           hideLoading();
         }
       } else {
         assessments = loadAssessmentsLocal();
+        rebuildBaseline();
       }
       renderAndBind();
     }

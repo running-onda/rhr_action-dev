@@ -319,6 +319,95 @@
       font-size: 11px;
     }
 
+    .folder-toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      margin: 0 0 10px;
+      font-size: 12px;
+      color: var(--ink-secondary);
+    }
+
+    .folder-toolbar select {
+      height: 30px;
+      font-size: 12px;
+      border-radius: 8px;
+    }
+
+    .folder-toolbar .btn-copy:disabled {
+      opacity: 0.5;
+      cursor: default;
+    }
+
+    .folder-toolbar-sep {
+      width: 1px;
+      height: 18px;
+      background: var(--line);
+      margin: 0 4px;
+    }
+
+    .folder-selected {
+      font-weight: 700;
+    }
+
+    .folder-notice {
+      margin: 0 0 10px;
+      font-size: 12px;
+      color: var(--ink-muted);
+    }
+
+    .table .col-check {
+      width: 28px;
+      padding-right: 0;
+    }
+
+    .table .folder-head td {
+      padding: 0;
+      background: #fafafa;
+      border-bottom: 1px solid var(--line);
+    }
+
+    .folder-toggle {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      width: 100%;
+      padding: 10px 10px;
+      border: none;
+      background: transparent;
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--ink);
+      text-align: left;
+      cursor: pointer;
+    }
+
+    .folder-toggle:hover {
+      background: rgba(26, 39, 68, 0.04);
+    }
+
+    .folder-caret {
+      display: inline-block;
+      width: 10px;
+      color: var(--ink-muted);
+      transition: transform 0.15s;
+    }
+
+    .folder-toggle[aria-expanded="true"] .folder-caret {
+      transform: rotate(90deg);
+    }
+
+    .folder-count {
+      font-weight: 600;
+      color: var(--ink-muted);
+    }
+
+    .folder-group.is-collapsed tr.room-row {
+      display: none;
+    }
+
     .table a {
       color: var(--ink);
       text-decoration: underline;
@@ -557,6 +646,11 @@
             <label for="managerName">上司名</label>
             <input id="managerName" type="text" placeholder="例）佐藤 花子" />
           </div>
+          <div class="field" id="createFolderField" hidden>
+            <label for="createFolderSelect">作成先フォルダ</label>
+            <select id="createFolderSelect"></select>
+            <p class="field-hint">一覧で最後に開いたフォルダが選ばれます。</p>
+          </div>
           <div class="actions">
             <button type="button" class="btn-header btn-primary" id="createRoomBtn">ルーム作成</button>
             <button type="button" class="btn-header btn-secondary" id="refreshBtn">一覧更新</button>
@@ -574,9 +668,19 @@
 
         <section class="card">
           <h2>作成済みルーム一覧</h2>
+          <div class="folder-toolbar" id="folderToolbar" hidden>
+            <button type="button" class="btn-copy" id="newFolderBtn">＋ フォルダ作成</button>
+            <span class="folder-toolbar-sep" aria-hidden="true"></span>
+            <span class="folder-selected" id="selectedCount">選択 0 件</span>
+            <label class="folder-move-label" for="moveFolderSelect">を</label>
+            <select id="moveFolderSelect" aria-label="移動先フォルダ"></select>
+            <button type="button" class="btn-copy" id="moveRoomsBtn" disabled>へ移動</button>
+          </div>
+          <p class="folder-notice" id="folderNotice" hidden></p>
           <table class="table" aria-label="rooms">
             <thead>
               <tr>
+                <th class="col-check"><input type="checkbox" id="selectAllRooms" aria-label="表示中のルームをすべて選択" /></th>
                 <th>社員名</th>
                 <th>評定前職級</th>
                 <th>評定後職級</th>

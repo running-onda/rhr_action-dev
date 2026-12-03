@@ -43,3 +43,23 @@ export async function getRoomSummaries(limit = 200) {
   return await apiCall("getRoomSummary", { limit });
 }
 
+/** 軽量な更新検知（ポーリング用）。roomsシートの updatedAt のみ返す */
+export async function getRoomVersion(roomId) {
+  return await apiCall("getRoomVersion", { roomId });
+}
+
+
+/** ルーム一覧のフォルダ名一覧 */
+export async function getFolders() {
+  return await apiCall("getFolders", {});
+}
+
+/** フォルダを作成（同名があれば何もしない） */
+export async function createFolder(name) {
+  return await apiCall("createFolder", { name });
+}
+
+/** ルームの所属フォルダだけを変更（ルームID・URL・評価データは変わらない）。folder="" で未分類 */
+export async function moveRooms(roomIds, folder) {
+  return await apiCall("moveRooms", { roomIds, folder });
+}

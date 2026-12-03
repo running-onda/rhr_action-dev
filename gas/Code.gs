@@ -46,6 +46,12 @@ function doGet(e) {
       case "getRoomSummary":
         data = getRoomSummary_({ roomId: body.roomId, limit: body.limit });
         break;
+      case "getRoomVersion":
+        data = getRoomVersion_({ roomId: body.roomId });
+        break;
+      case "getFolders":
+        data = getFolders_();
+        break;
       default:
         return jsonpError_(p.callback, "VALIDATION_ERROR", "Unsupported action for GET");
     }
@@ -89,6 +95,14 @@ function doPost(e) {
         return jsonOk_(getRooms_(body));
       case "getRoomSummary":
         return jsonOk_(getRoomSummary_(body));
+      case "getRoomVersion":
+        return jsonOk_(getRoomVersion_(body));
+      case "getFolders":
+        return jsonOk_(getFolders_());
+      case "createFolder":
+        return jsonOk_(createFolder_(body));
+      case "moveRooms":
+        return jsonOk_(moveRooms_(body));
       default:
         return jsonError("VALIDATION_ERROR", "Unknown action");
     }
@@ -122,6 +136,7 @@ function createRoom_(body) {
   const gradeRank = normalizeGradeRank_(body.gradeRank, gradeTierIndex);
   const gradeIndex = guidelineIndexForTier_(gradeTierIndex);
   const gradeName = formatGradeLabel_(gradeTierIndex, gradeRank);
+  const folder = normalizeFolderName_(body.folder);
 
   if (!employeeName) throw new Error("VALIDATION_ERROR: employeeName");
 
@@ -133,7 +148,8 @@ function createRoom_(body) {
   const roomId = generateRoomId_(id => hasRoomId_(sh, id));
   const status = "active";
 
-  const row = buildRoomRow_({
+  const header = sh.getRange(1, 1, 1, sh.getLastColumn()).getValues()[0].map(String);
+  const row = buildRoomRow_(header, {
     roomId: roomId,
     employeeName: employeeName,
     gradeIndex: gradeIndex,
@@ -147,9 +163,11 @@ function createRoom_(body) {
     gradeBeforeTierIndex: gradeTierIndex,
     gradeBeforeRank: gradeRank,
     gradeAfterTierIndex: "",
-    gradeAfterRank: ""
+    gradeAfterRank: "",
+    folder: folder
   });
   sh.appendRow(row);
+  if (folder) addFolderToList_(folder);
 
   return {
     roomId: roomId,
@@ -166,6 +184,7 @@ function createRoom_(body) {
     gradeLabelAfter: "",
     managerName: managerName,
     status: status,
+    folder: folder,
     createdAt: now.toISOString(),
     updatedAt: now.toISOString()
   };
@@ -215,54 +234,16 @@ function updateRoomGrade_(body) {
 }
 
 function saveAssessment_(body) {
-  const roomId = String(body.roomId || "").trim();
-  const itemKey = String(body.itemKey || "").trim();
-  const category = String(body.category || "").trim();
-  const middle = String(body.middle || "").trim();
-  const item = String(body.item || "").trim();
-  const evaluatorRole = String(body.evaluatorRole || "").trim(); // employee | manager
-  const supervisorIndex = Number(body.supervisorIndex || 0);
-  const supervisorName = String(body.supervisorName || "").trim();
-  const rating = Number(body.rating || 0);
-  const comment = String(body.comment || "");
-
-  if (!roomId) throw new Error("VALIDATION_ERROR: roomId");
-  if (!itemKey) throw new Error("VALIDATION_ERROR: itemKey");
-  if (!evaluatorRole) throw new Error("VALIDATION_ERROR: evaluatorRole");
-  if (!Number.isFinite(supervisorIndex)) throw new Error("VALIDATION_ERROR: supervisorIndex");
-  if (!Number.isFinite(rating)) throw new Error("VALIDATION_ERROR: rating");
-
-  const ss = getSs_();
-  const sh = ss.getSheetByName(SHEET_ASSESSMENTS);
-  const now = new Date();
-
-  const key = compositeKey_(roomId, itemKey, evaluatorRole, supervisorIndex);
-  const rowIdx = findRowByKey_(sh, key, /*keyCol*/ 1);
-
-  const row = [
-    key,
-    roomId,
-    itemKey,
-    category,
-    middle,
-    item,
-    evaluatorRole,
-    supervisorIndex,
-    supervisorName,
-    rating,
-    comment,
-    now
-  ];
-
-  if (rowIdx > 0) {
-    sh.getRange(rowIdx, 1, 1, row.length).setValues([row]);
-  } else {
-    sh.appendRow(row);
-  }
-
-  touchRoomUpdatedAt_(roomId, now);
-
-  return { roomId: roomId, itemKey: itemKey, updatedAt: now.toISOString() };
+  // 単一行保存もバッチ保存と同じ保護付きコアを通す
+  const result = saveAssessmentBatch_({
+    roomId: body.roomId,
+    rows: [body]
+  });
+  return {
+    roomId: result.roomId,
+    itemKey: String(body.itemKey || "").trim(),
+    updatedAt: result.updatedAt
+  };
 }
 
 function saveAssessmentBatch_(body) {
@@ -271,19 +252,53 @@ function saveAssessmentBatch_(body) {
   if (!roomId) throw new Error("VALIDATION_ERROR: roomId");
   if (!rows.length) throw new Error("VALIDATION_ERROR: rows");
 
+  // 複数評価者の同時保存で行の競合・重複が起きないよう排他ロック
+  const lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    return saveRowsLocked_(roomId, rows);
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function isTruthyFlag_(v) {
+  return v === true || v === 1 || v === "1" || v === "true";
+}
+
+function padRow_(row, width) {
+  const out = Array.isArray(row) ? row.slice(0, width) : [];
+  while (out.length < width) out.push("");
+  return out;
+}
+
+function saveRowsLocked_(roomId, rows) {
   const ss = getSs_();
   const sh = ss.getSheetByName(SHEET_ASSESSMENTS);
   const now = new Date();
 
-  // Build map pk -> rowIndex for quick upsert
+  // 読み取りは1回。書き込みは「変更した行」と「新規行」だけ。
+  // 他ルーム・他評価者の行は一切書き戻さない（既存データ保護）。
   const values = sh.getDataRange().getValues();
-  const pkToRow = new Map();
+  const width = Math.max(values[0].length, 12);
+  const idx = indexMap_(values[0]);
+  const pkToIdx = new Map();
   for (let i = 1; i < values.length; i++) {
     const pk = String(values[i][0] || "");
-    if (pk) pkToRow.set(pk, i + 1);
+    if (pk) pkToIdx.set(pk, i);
   }
 
+  const updates = []; // { rowNum, rowArr }
+  const appends = [];
+  const appendPkToIdx = new Map();
   const updated = [];
+  const conflicts = [];
+
+  function queueUpdate(sheetIdx, rowArr) {
+    values[sheetIdx] = rowArr;
+    updates.push({ rowNum: sheetIdx + 1, rowArr: padRow_(rowArr, width) });
+  }
+
   rows.forEach(r => {
     const itemKey = String(r.itemKey || "").trim();
     const category = String(r.category || "").trim();
@@ -294,39 +309,136 @@ function saveAssessmentBatch_(body) {
     const supervisorName = String(r.supervisorName || "").trim();
     const rating = Number(r.rating || 0);
     const comment = String(r.comment || "");
+    const wantsClear = isTruthyFlag_(r.clear);
+    const nameOnly = isTruthyFlag_(r.nameOnly);
+    const hasBase = isTruthyFlag_(r.hasBase);
 
     if (!itemKey || !evaluatorRole || !Number.isFinite(supervisorIndex) || !Number.isFinite(rating)) return;
 
     const pk = compositeKey_(roomId, itemKey, evaluatorRole, supervisorIndex);
-    const row = [
-      pk,
-      roomId,
-      itemKey,
-      category,
-      middle,
-      item,
-      evaluatorRole,
-      supervisorIndex,
-      supervisorName,
-      rating,
-      comment,
-      now
-    ];
+    const isEmpty = !(rating > 0) && !comment.trim();
+    const sheetIdx = pkToIdx.get(pk);
+    const appendIdx = appendPkToIdx.get(pk);
 
-    const rowIdx = pkToRow.get(pk);
-    if (rowIdx) sh.getRange(rowIdx, 1, 1, row.length).setValues([row]);
-    else sh.appendRow(row);
+    // 競合チェック: 画面を読み込んだ時点の値（base）と、いまシートにある値が違えば、
+    // 他の画面がその欄を先に保存している。古い前提の値で上書きせず、競合として返す。
+    // base を送らない旧フロントからの保存は従来どおり扱う（後方互換）。
+    if (hasBase) {
+      const curArr = sheetIdx !== undefined ? values[sheetIdx]
+        : appendIdx !== undefined ? appends[appendIdx] : null;
+      const curRating = curArr ? Number(curArr[idx.rating] || 0) || 0 : 0;
+      const curComment = curArr ? String(curArr[idx.comment] || "") : "";
+      const baseRating = Number(r.baseRating || 0) || 0;
+      const baseComment = String(r.baseComment || "");
+      const sameAsBase = curRating === baseRating && curComment.trim() === baseComment.trim();
+      const sameAsNew = curRating === rating && curComment.trim() === comment.trim();
+      if (!sameAsBase && !sameAsNew) {
+        const curAt = curArr && curArr[idx.updated_at] instanceof Date ? curArr[idx.updated_at].toISOString() : "";
+        conflicts.push({
+          itemKey: itemKey,
+          evaluatorRole: evaluatorRole,
+          supervisorIndex: supervisorIndex,
+          supervisorName: curArr ? String(curArr[idx.supervisor_name] || "") : "",
+          rating: curRating,
+          comment: curComment,
+          updatedAt: curAt
+        });
+        return;
+      }
+    }
+
+    // 名前だけの変更: 点数・コメント・更新時刻には触れず、名前の列だけ書き換える
+    if (nameOnly) {
+      if (sheetIdx !== undefined && idx.supervisor_name >= 0 &&
+          String(values[sheetIdx][idx.supervisor_name] || "") !== supervisorName) {
+        const existing = padRow_(values[sheetIdx], width);
+        existing[idx.supervisor_name] = supervisorName;
+        queueUpdate(sheetIdx, existing);
+        updated.push({ itemKey, evaluatorRole, supervisorIndex });
+      }
+      return;
+    }
+
+    // 保護: 空欄行（点数なし・コメントなし）は、明示的なクリア指定（clear）が
+    // ない限り、既存の入力済み点数・コメントを上書きしない。
+    // 名前だけの更新は名前列のみ書き換える。
+    if (isEmpty && !wantsClear) {
+      if (sheetIdx !== undefined) {
+        const exRating = Number(values[sheetIdx][idx.rating] || 0);
+        const exComment = String(values[sheetIdx][idx.comment] || "");
+        if (exRating > 0 || exComment.trim()) {
+          if (idx.supervisor_name >= 0 && supervisorName &&
+              String(values[sheetIdx][idx.supervisor_name] || "") !== supervisorName) {
+            const existing = padRow_(values[sheetIdx], width);
+            existing[idx.supervisor_name] = supervisorName;
+            existing[idx.updated_at] = now;
+            queueUpdate(sheetIdx, existing);
+            updated.push({ itemKey, evaluatorRole, supervisorIndex });
+          }
+          return;
+        }
+      } else if (appendIdx !== undefined) {
+        const exRating = Number(appends[appendIdx][idx.rating] || 0);
+        const exComment = String(appends[appendIdx][idx.comment] || "");
+        if (exRating > 0 || exComment.trim()) return;
+      } else if (!supervisorName) {
+        return;
+      }
+    }
+
+    const rowArr = new Array(width).fill("");
+    rowArr[0] = pk;
+    rowArr[1] = roomId;
+    rowArr[2] = itemKey;
+    rowArr[3] = category;
+    rowArr[4] = middle;
+    rowArr[5] = item;
+    rowArr[6] = evaluatorRole;
+    rowArr[7] = supervisorIndex;
+    rowArr[8] = supervisorName;
+    rowArr[9] = rating;
+    rowArr[10] = comment;
+    rowArr[11] = now;
+
+    if (sheetIdx !== undefined) {
+      queueUpdate(sheetIdx, rowArr);
+    } else if (appendIdx !== undefined) {
+      appends[appendIdx] = rowArr;
+    } else {
+      appendPkToIdx.set(pk, appends.length);
+      appends.push(rowArr);
+    }
     updated.push({ itemKey, evaluatorRole, supervisorIndex });
   });
 
-  touchRoomUpdatedAt_(roomId, now);
-  return { roomId, updatedCount: updated.length, updatedAt: now.toISOString() };
+  updates.forEach(u => {
+    sh.getRange(u.rowNum, 1, 1, width).setValues([u.rowArr]);
+  });
+  if (appends.length) {
+    sh.getRange(sh.getLastRow() + 1, 1, appends.length, width).setValues(appends);
+  }
+
+  if (updated.length) {
+    touchRoomUpdatedAt_(roomId, now);
+  }
+  return { roomId, updatedCount: updated.length, updatedAt: now.toISOString(), conflicts: conflicts };
 }
 
 function deleteRoom_(body) {
   const roomId = String(body.roomId || "").trim();
   if (!roomId) throw new Error("VALIDATION_ERROR: roomId");
 
+  // 保存処理（全体書き戻し）との競合を防ぐため同じロックを使う
+  const lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    return deleteRoomLocked_(roomId);
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function deleteRoomLocked_(roomId) {
   const ss = getSs_();
   const rooms = ss.getSheetByName(SHEET_ROOMS);
   const room = getRoomById_(rooms, roomId);
@@ -406,13 +518,14 @@ function getAssessment_(body) {
     if (role === "employee") {
       out[itemKey].selfRating = rating;
       out[itemKey].selfComment = comment;
-      out[itemKey].updatedAt = updatedAt;
+      out[itemKey].selfUpdatedAt = updatedAt;
+      if (updatedAt > String(out[itemKey].updatedAt || "")) out[itemKey].updatedAt = updatedAt;
     } else {
       while (out[itemKey].supervisors.length <= sidx) {
         out[itemKey].supervisors.push({ name: "", rating: 0, comment: "" });
       }
-      out[itemKey].supervisors[sidx] = { name: name, rating: rating, comment: comment };
-      out[itemKey].updatedAt = updatedAt || out[itemKey].updatedAt;
+      out[itemKey].supervisors[sidx] = { name: name, rating: rating, comment: comment, updatedAt: updatedAt };
+      if (updatedAt > String(out[itemKey].updatedAt || "")) out[itemKey].updatedAt = updatedAt;
     }
   }
 
@@ -443,6 +556,124 @@ function getRoomSummary_(body) {
     return getRoomDetailSummary_(roomId);
   }
   return getRoomsSummary_(Number(body.limit || 200));
+}
+
+/** 軽量ポーリング用: rooms シートだけを読んで最終更新時刻を返す */
+function getRoomVersion_(body) {
+  const roomId = String(body.roomId || "").trim();
+  if (!roomId) throw new Error("VALIDATION_ERROR: roomId");
+  const ss = getSs_();
+  const room = getRoomById_(ss.getSheetByName(SHEET_ROOMS), roomId);
+  if (!room) throw new Error("NOT_FOUND");
+  return { roomId: roomId, updatedAt: room.updatedAt };
+}
+
+// -------------------------
+// Folders（ルーム一覧の整理用）
+// - フォルダ名の一覧: settings シートの key="folders"（値は JSON 配列）
+// - 各ルームの所属: rooms シートの folder 列（空欄＝未分類）
+// - 「移動」は folder 列だけを書き換える。ルームID・URL・評価データは変えない。
+// -------------------------
+
+const FOLDERS_SETTING_KEY = "folders";
+
+function normalizeFolderName_(name) {
+  const s = String(name || "").replace(/\s+/g, " ").trim();
+  if (s.length > 60) throw new Error("VALIDATION_ERROR: folder name too long");
+  return s;
+}
+
+function readFolderList_() {
+  const sh = getSs_().getSheetByName(SHEET_SETTINGS);
+  const values = sh.getDataRange().getValues();
+  for (let i = 1; i < values.length; i++) {
+    if (String(values[i][0] || "") === FOLDERS_SETTING_KEY) {
+      try {
+        const arr = JSON.parse(String(values[i][1] || "[]"));
+        return { rowNum: i + 1, folders: Array.isArray(arr) ? arr.map(String).filter(Boolean) : [] };
+      } catch (err) {
+        return { rowNum: i + 1, folders: [] };
+      }
+    }
+  }
+  return { rowNum: -1, folders: [] };
+}
+
+function writeFolderList_(rowNum, folders) {
+  const sh = getSs_().getSheetByName(SHEET_SETTINGS);
+  const json = JSON.stringify(folders);
+  if (rowNum > 0) sh.getRange(rowNum, 2).setValue(json);
+  else sh.appendRow([FOLDERS_SETTING_KEY, json]);
+}
+
+function addFolderToList_(name) {
+  const cur = readFolderList_();
+  if (cur.folders.indexOf(name) >= 0) return cur.folders;
+  const next = cur.folders.concat([name]);
+  writeFolderList_(cur.rowNum, next);
+  return next;
+}
+
+function getFolders_() {
+  return { folders: readFolderList_().folders };
+}
+
+function createFolder_(body) {
+  const name = normalizeFolderName_(body.name);
+  if (!name) throw new Error("VALIDATION_ERROR: name");
+  if (name === "未分類") throw new Error("VALIDATION_ERROR: 「未分類」は使えません");
+  const lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    return { folders: addFolderToList_(name), created: name };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function parseIdList_(raw) {
+  if (Array.isArray(raw)) return raw.map(String);
+  const s = String(raw || "").trim();
+  if (!s) return [];
+  if (s.charAt(0) === "[") {
+    try {
+      const arr = JSON.parse(s);
+      return Array.isArray(arr) ? arr.map(String) : [];
+    } catch (err) {
+      throw new Error("VALIDATION_ERROR: roomIds");
+    }
+  }
+  return s.split(",");
+}
+
+function moveRooms_(body) {
+  const roomIds = parseIdList_(body.roomIds).map(x => x.trim()).filter(Boolean);
+  if (!roomIds.length) throw new Error("VALIDATION_ERROR: roomIds");
+  const folder = normalizeFolderName_(body.folder); // "" ＝ 未分類へ戻す
+
+  const lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    const sh = getSs_().getSheetByName(SHEET_ROOMS);
+    ensureRoomsColumns_(sh);
+    const values = sh.getDataRange().getValues();
+    const idx = indexMapRooms_(values[0]);
+    if (idx.folder < 0) throw new Error("INTERNAL_ERROR: folder column");
+    const want = new Set(roomIds);
+    const moved = [];
+    for (let i = 1; i < values.length; i++) {
+      const id = String(values[i][idx.room_id] || "");
+      if (!want.has(id)) continue;
+      // folder 列の1セルだけを書き換える（updated_at も含め他の列には触れない）
+      sh.getRange(i + 1, idx.folder + 1).setValue(folder);
+      moved.push(id);
+      want.delete(id);
+    }
+    if (folder) addFolderToList_(folder);
+    return { folder: folder, moved: moved, notFound: Array.from(want) };
+  } finally {
+    lock.releaseLock();
+  }
 }
 
 // -------------------------
@@ -498,10 +729,15 @@ function getProp_(k) {
   return PropertiesService.getScriptProperties().getProperty(k);
 }
 
+let ssCache_ = null;
+
 function getSs_() {
+  // 1回のリクエスト内で何度も openById しない（保存の高速化）
+  if (ssCache_) return ssCache_;
   const id = String(getProp_("SPREADSHEET_ID") || "");
   if (!id) throw new Error("Missing SPREADSHEET_ID");
-  return SpreadsheetApp.openById(id);
+  ssCache_ = SpreadsheetApp.openById(id);
+  return ssCache_;
 }
 
 /** Apps Script エディタ左上のプロジェクト名を設定（Drive 上のファイル名） */
@@ -523,7 +759,8 @@ function renameProjectOnce() {
 }
 
 function ensureSheets_() {
-  ensureProjectName_();
+  // プロジェクト名の確認（Drive 呼び出し）は毎回のAPI処理では行わない（保存の高速化）。
+  // 必要な場合はエディタから renameProjectOnce を手動実行する。
   const ss = getSs_();
   if (!ss.getSheetByName(SHEET_ROOMS)) {
     const sh = ss.insertSheet(SHEET_ROOMS);
@@ -637,7 +874,6 @@ function findRowByKey_(sheet, key, keyCol) {
 function touchRoomUpdatedAt_(roomId, now) {
   const ss = getSs_();
   const rooms = ss.getSheetByName(SHEET_ROOMS);
-  ensureRoomsColumns_(rooms);
   const header = rooms.getRange(1, 1, 1, rooms.getLastColumn()).getValues()[0];
   const idx = indexMapRooms_(header);
   const rowNum = findRoomRowNum_(rooms, roomId, idx);
@@ -693,7 +929,8 @@ function ensureRoomsColumns_(roomsSheet) {
     "grade_before_tier_index",
     "grade_before_rank",
     "grade_after_tier_index",
-    "grade_after_rank"
+    "grade_after_rank",
+    "folder"
   ];
   let changed = false;
   required.forEach(col => {
@@ -707,24 +944,29 @@ function ensureRoomsColumns_(roomsSheet) {
   }
 }
 
-function buildRoomRow_(o) {
-  const headerLen = 14;
-  const row = new Array(headerLen).fill("");
-  row[0] = o.roomId;
-  row[1] = o.employeeName;
-  row[2] = o.gradeIndex;
-  row[3] = o.gradeName;
-  row[4] = o.managerName;
-  row[5] = o.status;
-  row[6] = o.createdAt;
-  row[7] = o.updatedAt;
-  row[8] = o.gradeTierIndex;
-  row[9] = o.gradeRank;
-  row[10] = o.gradeBeforeTierIndex;
-  row[11] = o.gradeBeforeRank;
-  row[12] = o.gradeAfterTierIndex;
-  row[13] = o.gradeAfterRank;
-  return row;
+/**
+ * rooms シートの見出し名に合わせて1行を組み立てる。
+ * 列の並びや列数が環境ごとに違っても、正しい列に値が入るようにする。
+ */
+function buildRoomRow_(header, o) {
+  const byName = {
+    room_id: o.roomId,
+    employee_name: o.employeeName,
+    grade_index: o.gradeIndex,
+    grade_name: o.gradeName,
+    manager_name: o.managerName,
+    status: o.status,
+    created_at: o.createdAt,
+    updated_at: o.updatedAt,
+    grade_tier_index: o.gradeTierIndex,
+    grade_rank: o.gradeRank,
+    grade_before_tier_index: o.gradeBeforeTierIndex,
+    grade_before_rank: o.gradeBeforeRank,
+    grade_after_tier_index: o.gradeAfterTierIndex,
+    grade_after_rank: o.gradeAfterRank,
+    folder: o.folder || ""
+  };
+  return header.map(h => (Object.prototype.hasOwnProperty.call(byName, h) ? byName[h] : ""));
 }
 
 function getRoomById_(roomsSheet, roomId) {
@@ -742,7 +984,9 @@ function getRoomById_(roomsSheet, roomId) {
 function roomRowToObj_(row, idx) {
   const createdAt = row[idx.created_at] instanceof Date ? row[idx.created_at].toISOString() : "";
   const updatedAt = row[idx.updated_at] instanceof Date ? row[idx.updated_at].toISOString() : "";
-  let gradeTierIndex = idx.grade_tier_index >= 0 ? Number(row[idx.grade_tier_index]) : NaN;
+  // 空欄セルは Number("") = 0（育成）にならないよう NaN 扱いにし、旧形式の grade_name から復元する
+  const numOrNaN = v => (v === "" || v === null || v === undefined ? NaN : Number(v));
+  let gradeTierIndex = idx.grade_tier_index >= 0 ? numOrNaN(row[idx.grade_tier_index]) : NaN;
   let gradeRank = idx.grade_rank >= 0 ? String(row[idx.grade_rank] || "") : "";
   const gradeName = String(row[idx.grade_name] || "");
 
@@ -753,7 +997,7 @@ function roomRowToObj_(row, idx) {
   }
 
   let beforeTierIndex = idx.grade_before_tier_index >= 0
-    ? Number(row[idx.grade_before_tier_index])
+    ? numOrNaN(row[idx.grade_before_tier_index])
     : gradeTierIndex;
   let beforeRank = idx.grade_before_rank >= 0
     ? String(row[idx.grade_before_rank] || "")
@@ -786,6 +1030,8 @@ function roomRowToObj_(row, idx) {
       afterTierIndex === "" ? "" : formatGradeLabel_(afterTierIndex, afterRank),
     managerName: String(row[idx.manager_name] || ""),
     status: String(row[idx.status] || ""),
+    // フォルダ列がない・空欄の既存ルームは "" ＝「未分類」として扱う（データは書き換えない）
+    folder: idx.folder >= 0 ? String(row[idx.folder] || "").trim() : "",
     createdAt: createdAt,
     updatedAt: updatedAt
   };
@@ -826,7 +1072,8 @@ function indexMapRooms_(header) {
     grade_before_tier_index: map["grade_before_tier_index"] ?? -1,
     grade_before_rank: map["grade_before_rank"] ?? -1,
     grade_after_tier_index: map["grade_after_tier_index"] ?? -1,
-    grade_after_rank: map["grade_after_rank"] ?? -1
+    grade_after_rank: map["grade_after_rank"] ?? -1,
+    folder: map["folder"] ?? -1
   };
 }
 
@@ -862,6 +1109,7 @@ function roomSummaryRow_(r, stats) {
     gradeLabelBefore: r.gradeLabelBefore || r.gradeName,
     gradeLabelAfter: r.gradeLabelAfter || "",
     managerName: r.managerName,
+    folder: r.folder || "",
     selfAvg: stats.selfAvg,
     managerAvg: stats.managerAvg,
     lastUpdatedAt: stats.last
@@ -892,18 +1140,18 @@ function getRoomsSummary_(limit) {
   const aHeader = aValues[0];
   const aidx = indexMap_(aHeader);
 
-  const agg = new Map(); // roomId -> {selfSum,selfCount, mgr0Sum,mgr0Count, last}
+  const agg = new Map(); // roomId -> {selfSum,selfCount, mgrItems: Map(itemKey -> {sum,count}), last}
 
   for (let i = 1; i < aValues.length; i++) {
     const r = aValues[i];
     const roomId = String(r[aidx.room_id] || "");
     if (!roomId) continue;
     const role = String(r[aidx.evaluator_role] || "");
-    const sidx = Number(r[aidx.supervisor_index] || 0);
+    const itemKey = String(r[aidx.item_key] || "");
     const rating = Number(r[aidx.rating] || 0);
     const updatedAt = r[aidx.updated_at] instanceof Date ? r[aidx.updated_at].toISOString() : "";
 
-    if (!agg.has(roomId)) agg.set(roomId, { selfSum: 0, selfCount: 0, mgrSum: 0, mgrCount: 0, last: "" });
+    if (!agg.has(roomId)) agg.set(roomId, { selfSum: 0, selfCount: 0, mgrItems: new Map(), last: "" });
     const a = agg.get(roomId);
     if (updatedAt && updatedAt > a.last) a.last = updatedAt;
 
@@ -911,16 +1159,31 @@ function getRoomsSummary_(limit) {
       a.selfSum += rating;
       a.selfCount += 1;
     }
-    if (rating > 0 && role === "manager" && sidx === 0) {
-      a.mgrSum += rating;
-      a.mgrCount += 1;
+    // 上司評価: 評価済み（rating > 0）の上司全員を項目ごとに平均する。
+    // 未入力（0点）は計算に含めない。
+    if (rating > 0 && role === "manager") {
+      let m = a.mgrItems.get(itemKey);
+      if (!m) {
+        m = { sum: 0, count: 0 };
+        a.mgrItems.set(itemKey, m);
+      }
+      m.sum += rating;
+      m.count += 1;
     }
   }
 
   const out = rooms.map(r => {
-    const a = agg.get(r.roomId) || { selfSum: 0, selfCount: 0, mgrSum: 0, mgrCount: 0, last: "" };
+    const a = agg.get(r.roomId) || { selfSum: 0, selfCount: 0, mgrItems: new Map(), last: "" };
     const selfAvg = a.selfCount ? a.selfSum / a.selfCount : 0;
-    const mgrAvg = a.mgrCount ? a.mgrSum / a.mgrCount : 0;
+    let mgrItemSum = 0;
+    let mgrItemCount = 0;
+    a.mgrItems.forEach(m => {
+      if (m.count > 0) {
+        mgrItemSum += m.sum / m.count;
+        mgrItemCount += 1;
+      }
+    });
+    const mgrAvg = mgrItemCount ? mgrItemSum / mgrItemCount : 0;
     return roomSummaryRow_(r, { selfAvg: selfAvg, managerAvg: mgrAvg, last: a.last || r.updatedAt });
   });
 
@@ -961,19 +1224,38 @@ function getRoomDetailSummary_(roomId) {
     const updatedAt = r[aidx.updated_at] instanceof Date ? r[aidx.updated_at].toISOString() : "";
     if (updatedAt && updatedAt > last) last = updatedAt;
 
-    if (!map[itemKey]) map[itemKey] = { itemKey, category, middle, item, selfRating: 0, managerRating: 0, selfComment: "", managerComment: "", managerName: "" };
+    if (!map[itemKey]) map[itemKey] = { itemKey, category, middle, item, selfRating: 0, selfComment: "", sups: [] };
     const it = map[itemKey];
     if (role === "employee") {
       it.selfRating = rating;
       it.selfComment = comment;
-    } else if (role === "manager" && sidx === 0) {
-      it.managerRating = rating;
-      it.managerComment = comment;
-      it.managerName = sname;
+    } else if (role === "manager") {
+      while (it.sups.length <= sidx) it.sups.push({ name: "", rating: 0, comment: "" });
+      it.sups[sidx] = { name: sname, rating: rating, comment: comment };
     }
   }
 
-  const items = Object.keys(map).map(k => map[k]);
+  // 上司評価: 評価済み（rating > 0）の上司のみで平均。未入力は0点扱いしない。
+  const items = Object.keys(map).map(k => {
+    const it = map[k];
+    const rated = it.sups.filter(s => Number(s.rating) > 0);
+    const managerRating = rated.length
+      ? rated.reduce((s, x) => s + Number(x.rating), 0) / rated.length
+      : 0;
+    const firstNamed = rated[0] || it.sups[0] || { name: "", comment: "" };
+    return {
+      itemKey: it.itemKey,
+      category: it.category,
+      middle: it.middle,
+      item: it.item,
+      selfRating: it.selfRating,
+      selfComment: it.selfComment,
+      managerRating: managerRating,
+      managerComment: firstNamed.comment || "",
+      managerName: firstNamed.name || "",
+      supervisors: it.sups
+    };
+  });
 
   const byCategoryMap = new Map();
   const byMiddleMap = new Map();
@@ -993,7 +1275,11 @@ function getRoomDetailSummary_(roomId) {
     if (it.managerRating > 0) { m.mgrSum += it.managerRating; m.mgrCount += 1; }
 
     if (it.selfComment) comments.push({ role: "employee", itemKey: it.itemKey, category: it.category, middle: it.middle, item: it.item, comment: it.selfComment });
-    if (it.managerComment) comments.push({ role: "manager", itemKey: it.itemKey, category: it.category, middle: it.middle, item: it.item, comment: it.managerComment, name: it.managerName });
+    (it.supervisors || []).forEach((sup, si) => {
+      if (sup && String(sup.comment || "").trim()) {
+        comments.push({ role: "manager", itemKey: it.itemKey, category: it.category, middle: it.middle, item: it.item, comment: sup.comment, name: sup.name || `上司${si + 1}` });
+      }
+    });
   });
 
   const byCategory = [...byCategoryMap.values()].map(x => ({

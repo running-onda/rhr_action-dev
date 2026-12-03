@@ -48,6 +48,26 @@
     return Number.isInteger(n) ? String(n) : n.toFixed(1);
   }
 
+  /** 点数が入っている上司の人数（未入力は数えない） */
+  function getManagerRatedCount(saved) {
+    const supervisors = Array.isArray(saved?.supervisors) ? saved.supervisors : [];
+    return supervisors.filter(s => Number(s.rating || 0) > 0).length;
+  }
+
+  /** ルーム内で使われている上司の人数（名前・点数・コメントのいずれかがある枠の最大数） */
+  function getSupervisorSlotCount(assessments) {
+    let max = 0;
+    Object.values(assessments || {}).forEach(saved => {
+      const sups = Array.isArray(saved?.supervisors) ? saved.supervisors : [];
+      let n = 0;
+      sups.forEach((s, i) => {
+        if (String(s?.name || "").trim() || Number(s?.rating || 0) > 0 || String(s?.comment || "").trim()) n = i + 1;
+      });
+      max = Math.max(max, n);
+    });
+    return max;
+  }
+
   function getManagerRating(saved) {
     const supervisors = Array.isArray(saved?.supervisors) ? saved.supervisors : [];
     const rated = supervisors.map(s => Number(s.rating || 0)).filter(r => r > 0);
@@ -124,16 +144,22 @@
           selfSum: 0,
           selfCount: 0,
           mgrSum: 0,
-          mgrCount: 0
+          mgrCount: 0,
+          mgrPartialCount: 0
         });
       }
     });
+
+    // 上司が2人以上いるルームで、1人分しか点数がない項目は「2人の平均」ではないので印を付ける
+    const multiSupervisor = getSupervisorSlotCount(assessments) >= 2;
 
     getData().forEach(d => {
       const saved = assessments[itemKey(d)] || {};
       const rating = Number(saved.selfRating ?? saved.rating ?? 0);
       const managerRating = getManagerRating(saved);
-      rows.push({ ...d, rating, managerRating });
+      const mgrRatedCount = getManagerRatedCount(saved);
+      const mgrPartial = multiSupervisor && mgrRatedCount === 1;
+      rows.push({ ...d, rating, managerRating, mgrRatedCount, mgrPartial });
       const mk = `${d.category}::${d.middle}`;
       const m = byMiddle.get(mk);
       if (m) {
@@ -144,6 +170,7 @@
         if (managerRating > 0) {
           m.mgrSum += managerRating;
           m.mgrCount += 1;
+          if (mgrPartial) m.mgrPartialCount += 1;
         }
       }
     });
@@ -297,31 +324,64 @@ ${ctx.minutes || "（なし）"}`;
     }
 
     const labels = middleList.map(m => m.middle);
-    const values = middleList.map(m => Number(m.avg10.toFixed(2)));
+    // 本人評価（赤）: 未入力の中項目は 0 点にせず欠損（線を描かない）
+    const values = middleList.map(m => (m.selfCount > 0 ? Number(m.avg10.toFixed(2)) : null));
+    // 上司2人の平均（青）: 項目ごとに「点数が入っている上司」の平均 → 中項目で平均。未入力は計算に含めない
+    const mgrValues = middleList.map(m => (m.mgrCount > 0 ? Number(m.mgrAvg10.toFixed(2)) : null));
+    // 上司1名分の点数しかない項目を含む中項目は、白抜きの点で表示する
+    const mgrPartial = middleList.map(m => m.mgrPartialCount > 0);
+    const hasPartial = mgrPartial.some((p, i) => p && mgrValues[i] !== null);
+
+    const SELF_COLOR = "#d63c3c";
+    const MGR_COLOR = "#2563c9";
 
     if (radarChart) {
       radarChart.destroy();
       radarChart = null;
     }
 
+    const datasets = [
+      {
+        label: "本人評価",
+        data: values,
+        backgroundColor: "rgba(214, 60, 60, 0.10)",
+        borderColor: SELF_COLOR,
+        borderWidth: 2,
+        pointBackgroundColor: SELF_COLOR,
+        pointBorderColor: "#fff",
+        pointBorderWidth: 1,
+        pointRadius: 4,
+        spanGaps: true
+      },
+      {
+        label: "上司2人の平均",
+        data: mgrValues,
+        backgroundColor: "rgba(37, 99, 201, 0.10)",
+        borderColor: MGR_COLOR,
+        borderWidth: 2,
+        pointBackgroundColor: mgrPartial.map(p => (p ? "#fff" : MGR_COLOR)),
+        pointBorderColor: mgrPartial.map(p => (p ? MGR_COLOR : "#fff")),
+        pointBorderWidth: mgrPartial.map(p => (p ? 2 : 1)),
+        pointRadius: mgrPartial.map(p => (p ? 5 : 4)),
+        spanGaps: true
+      }
+    ];
+
+    let note = host.parentElement.querySelector(".chart-note");
+    if (!note) {
+      note = document.createElement("p");
+      note.className = "chart-note";
+      host.insertAdjacentElement("afterend", note);
+    }
+    note.innerHTML =
+      "未入力の項目は 0 点にせず、計算から除いています。" +
+      (hasPartial
+        ? "<br>青の<strong>白抜きの点</strong>は、上司1名分の点数しか入っていない項目を含む中項目です（2人の平均ではありません）。"
+        : "");
+
     radarChart = new Chart(canvas, {
       type: "radar",
-      data: {
-        labels,
-        datasets: [
-          {
-            label: "自己評価",
-            data: values,
-            backgroundColor: "rgba(26, 39, 68, 0.15)",
-            borderColor: "#1a2744",
-            borderWidth: 2,
-            pointBackgroundColor: "#1a2744",
-            pointBorderColor: "#fff",
-            pointBorderWidth: 1,
-            pointRadius: 4
-          }
-        ]
-      },
+      data: { labels, datasets },
       options: {
         responsive: true,
         maintainAspectRatio: true,
@@ -333,7 +393,23 @@ ${ctx.minutes || "（なし）"}`;
             pointLabels: { font: { size: 10 } }
           }
         },
-        plugins: { legend: { display: false } }
+        plugins: {
+          legend: {
+            display: true,
+            position: "bottom",
+            labels: { font: { size: 11 }, boxWidth: 14 }
+          },
+          tooltip: {
+            callbacks: {
+              label(ctx) {
+                const v = ctx.raw;
+                if (v === null || v === undefined) return `${ctx.dataset.label}: 未入力`;
+                const partial = ctx.datasetIndex === 1 && mgrPartial[ctx.dataIndex];
+                return `${ctx.dataset.label}: ${v}${partial ? "（上司1名のみの項目を含む）" : ""}`;
+              }
+            }
+          }
+        }
       }
     });
   }
@@ -447,7 +523,7 @@ ${ctx.minutes || "（なし）"}`;
           <td>${escapeHtml(r.middle)}</td>
           <td>${escapeHtml(r.item)}</td>
           <td class="num">${formatScore(r.rating)}</td>
-          <td class="num">${formatScore(r.managerRating)}</td>
+          <td class="num">${formatScore(r.managerRating)}${r.mgrPartial ? '<span class="mgr-partial">（1名）</span>' : ""}</td>
         </tr>`;
       })
       .join("");

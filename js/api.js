@@ -1,6 +1,9 @@
 // GAS Web App API client
-// Reads: fetch POST -> JSONP GET fallback
-// Writes: fetch POST -> form POST (iframe) -> JSONP verify
+// 通常: fetch POST（application/x-www-form-urlencoded）
+//   - 「単純リクエスト」なので CORS のプリフライトが発生せず、GAS の応答をそのまま読める。
+//     （以前の application/json 送信はプリフライトで必ず失敗し、iframe 送信＋0.8秒待ち＋
+//      全件再取得の確認に回っていたため、保存が遅かった）
+// 予備: 読み込み → JSONP GET / 書き込み → iframe フォーム POST ＋ 保存確認
 
 export function getEnv() {
   return typeof window !== "undefined" && window.APP_ENV ? window.APP_ENV : {};
@@ -230,26 +233,45 @@ async function verifySavedAssessment(apiUrl, apiToken, roomId, rows) {
   }
 }
 
-async function writeApiCall(action, payload = {}) {
-  const { apiUrl, apiToken } = getApiConfig();
-  const body = { token: apiToken, action, ...payload };
+const FETCH_TIMEOUT_MS = 30000;
 
+/** フォーム形式で POST し、GAS の応答（JSON）を読む */
+async function fetchFormPost(apiUrl, fields) {
+  const body = new URLSearchParams();
+  Object.entries(fields).forEach(([k, v]) => body.set(k, v));
+  const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS) : null;
   try {
     const res = await fetch(apiUrl, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body)
+      body, // Content-Type: application/x-www-form-urlencoded（プリフライトなし）
+      signal: ctrl ? ctrl.signal : undefined
     });
     const text = await res.text();
-    const data = parseApiResponse(text);
-    if (action === "saveAssessmentBatch" && payload.roomId) {
-      await verifySavedAssessment(apiUrl, apiToken, payload.roomId, payload.rows || []);
-    }
-    return data;
+    if (!res.ok) throw new Error(`API_HTTP_${res.status}`);
+    return parseApiResponse(text);
   } catch (err) {
-    if (!shouldFallbackToForm(err)) throw err;
+    if (err && err.name === "AbortError") throw new Error("API_TIMEOUT");
+    throw err;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function writeApiCall(action, payload = {}) {
+  const { apiUrl, apiToken } = getApiConfig();
+  const fields = buildFormFields(apiToken, action, payload);
+
+  try {
+    // 応答で ok:true が返れば GAS 側で保存は確定している（追加の確認読み込みは不要）
+    return await fetchFormPost(apiUrl, fields);
+  } catch (err) {
+    // 予備経路（iframe 送信）に回すのは、ブラウザが通信自体をブロックした場合だけ。
+    // GAS のエラー応答・HTTP エラー・タイムアウトはそのまま失敗として返す（入力は画面に残り、再試行できる）。
+    if (!isLikelyCorsFailure(err) || !shouldFallbackToForm(err)) throw err;
   }
 
+  // iframe フォーム POST はレスポンスを読めないため、保存後の検証読み込みで確認する
   await formPostCall(apiUrl, buildFormFields(apiToken, action, payload));
   if (action === "saveAssessmentBatch" && payload.roomId) {
     await verifySavedAssessment(apiUrl, apiToken, payload.roomId, payload.rows || []);
@@ -262,22 +284,23 @@ export async function apiCall(action, payload = {}) {
   if (!apiUrl) throw new Error("API_URL_NOT_SET");
   if (!apiToken) throw new Error("API_TOKEN_NOT_SET");
 
-  const writeActions = new Set(["saveAssessment", "saveAssessmentBatch", "deleteRoom", "updateRoomGrade"]);
+  const writeActions = new Set([
+    "saveAssessment",
+    "saveAssessmentBatch",
+    "deleteRoom",
+    "updateRoomGrade",
+    "createFolder",
+    "moveRooms"
+  ]);
   if (writeActions.has(action)) {
     return await writeApiCall(action, payload);
   }
 
   try {
-    const res = await fetch(apiUrl, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ token: apiToken, action, ...payload })
-    });
-    const text = await res.text();
-    return parseApiResponse(text);
+    return await fetchFormPost(apiUrl, buildFormFields(apiToken, action, payload));
   } catch (err) {
     if (!isLikelyCorsFailure(err)) throw err;
-    const jsonpSupported = new Set(["createRoom", "getRooms", "getAssessment", "getRoomSummary"]);
+    const jsonpSupported = new Set(["createRoom", "getRooms", "getAssessment", "getRoomSummary", "getRoomVersion", "getFolders"]);
     if (jsonpSupported.has(action)) {
       return await jsonpCall(apiUrl, apiToken, action, payload);
     }
