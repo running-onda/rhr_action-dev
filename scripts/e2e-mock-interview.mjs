@@ -80,6 +80,19 @@ async function saveAll(page) {
   return await page.textContent("#saveToast");
 }
 
+// 項目の上司コメントのすぐ下にある「保存」ボタンで保存する
+async function saveItem(page, key) {
+  const sel = `.self-assess[data-assess-key="${key}"] [data-save-item]`;
+  await page.locator(sel).scrollIntoViewIfNeeded();
+  await page.click(sel);
+  await page.waitForFunction(s => {
+    const btn = document.querySelector(s);
+    const toast = document.getElementById("saveToast").textContent || "";
+    return btn && !btn.disabled && !toast.startsWith("保存中");
+  }, sel);
+  return await page.textContent("#saveToast");
+}
+
 function rowsOf(dump, roomId, itemKey) {
   const [header, ...rows] = dump.assessments;
   const ix = n => header.indexOf(n);
@@ -167,7 +180,7 @@ async function main() {
   const latestBtn = `${blockSel(KEY2)} [data-show-latest]`;
   await B3.page.locator(latestBtn).scrollIntoViewIfNeeded();
   const topOf = sel => B3.page.evaluate(s => document.querySelector(s).getBoundingClientRect().top, sel);
-  const blockTopBefore = await topOf(blockSel(KEY2));
+  const btnTopBefore = await topOf(latestBtn);
   const reqBefore = B3.requests.length;
   await B3.page.click(`${blockSel(KEY2)} [data-show-latest]`);
   await B3.page.waitForSelector(`${blockSel(KEY2)} [data-latest-saved]`);
@@ -183,10 +196,19 @@ async function main() {
   check(draft === "Bの書きかけコメント", "Bの書きかけコメントが残る", draft);
   const caret = await B3.page.evaluate(sel => document.querySelector(sel).selectionStart, bTa);
   check(caret === 3, "Bの書きかけ欄の入力位置（カーソル位置）が残る", String(caret));
-  const blockTopAfter = await topOf(blockSel(KEY2));
-  check(Math.abs(blockTopAfter - blockTopBefore) < 2, "見ている項目の画面上の位置が変わらない", `${blockTopBefore} → ${blockTopAfter}`);
-  // B がそのまま保存しても A の内容は残る
-  await saveAll(B3.page);
+  const btnTopAfter = await topOf(latestBtn);
+  check(Math.abs(btnTopAfter - btnTopBefore) < 2, "押したボタン（入力欄のすぐ下）の画面上の位置が変わらない", `${btnTopBefore} → ${btnTopAfter}`);
+  const latestBtnText = await B3.page.textContent(latestBtn);
+  check(latestBtnText === "最新の評価を表示", "取得後はボタンが元の表示に戻る", latestBtnText);
+  const btnOrder = await B3.page.evaluate(s => {
+    const block = document.querySelector(s);
+    const lastComment = [...block.querySelectorAll(".supervisor-comment")].pop();
+    const save = block.querySelector("[data-save-item]");
+    return Boolean(lastComment.compareDocumentPosition(save) & Node.DOCUMENT_POSITION_FOLLOWING);
+  }, blockSel(KEY2));
+  check(btnOrder, "「保存」ボタンが上司コメント欄の下にある");
+  // B がそのまま（項目の「保存」ボタンで）保存しても A の内容は残る
+  await saveItem(B3.page, KEY2);
   rows = rowsOf(await dump(), roomId, KEY2);
   check(rows.find(r => r.sidx === 0 && r.role === "manager")?.comment === "Aが保存した最新コメント" &&
     rows.find(r => r.sidx === 1 && r.role === "manager")?.comment === "Bの書きかけコメント", "続けてBが保存してもAの内容は残り、Bの内容も保存される");
@@ -197,7 +219,7 @@ async function main() {
   const failToast = await saveAll(B3.page);
   check(/失敗/.test(failToast), "通信失敗時に「失敗」と表示", failToast);
   check((await B3.page.inputValue(bTa)) === "通信失敗テストのコメント", "失敗しても入力した文章は残る");
-  const retryToast = await saveAll(B3.page);
+  const retryToast = await saveItem(B3.page, KEY2);
   rows = rowsOf(await dump(), roomId, KEY2);
   check(/保存済み/.test(retryToast) && rows.find(r => r.sidx === 1 && r.role === "manager")?.comment === "通信失敗テストのコメント", "そのまま再試行すると保存できる", retryToast);
   await A3.ctx.close();

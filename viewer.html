@@ -1181,6 +1181,22 @@
       font-weight: 600;
     }
 
+    .assess-action-buttons {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .assess-action-buttons .btn-item-save {
+      min-width: 72px;
+      background: var(--ink);
+      color: #fff;
+    }
+
+    .assess-action-buttons .btn-item-save:hover:not(:disabled) {
+      opacity: 0.85;
+    }
+
     .save-status.pending {
       color: #b06a00;
     }
@@ -1189,6 +1205,8 @@
       display: flex;
       align-items: center;
       justify-content: flex-end;
+      flex-wrap: wrap;
+      gap: 8px 14px;
       margin-top: 16px;
       padding-top: 14px;
       border-top: 1px solid var(--line);
@@ -2284,7 +2302,7 @@
           (localCur.rating !== rating || localCur.comment.trim() !== String(comment || "").trim());
         let note = "";
         if (conflicted) {
-          note = `<p class="latest-note is-conflict">他の画面で先に保存されていたため、あなたの入力は保存していません（入力は残っています）。内容を確認し、もう一度「すべてを保存する」を押すと、あなたの入力で上書きします。</p>`;
+          note = `<p class="latest-note is-conflict">他の画面で先に保存されていたため、あなたの入力は保存していません（入力は残っています）。内容を確認し、もう一度「保存」を押すと、あなたの入力で上書きします。</p>`;
         } else if (dirty) {
           note = `<p class="latest-note">あなたの画面には、この欄の未保存の入力があります。</p>`;
         }
@@ -2340,12 +2358,10 @@
           </div>`;
       }).join("");
 
-      const canFetch = Boolean(roomId && apiEnabled && key);
       return `
         <div class="score-compare-panel" data-score-compare>
           <div class="score-compare-head">
             <p class="score-compare-title">評価の比較（話し合い用）</p>
-            ${canFetch ? `<button type="button" class="btn-block-save btn-show-latest" data-show-latest="${escapeHtml(key)}">最新の評価を表示</button>` : ""}
           </div>
           <div class="score-compare-grid">
             <div class="score-chip score-chip-self">
@@ -2409,6 +2425,10 @@
           </div>
           <div class="assess-actions">
             ${renderSaveStatus(saved)}
+            <div class="assess-action-buttons">
+              ${roomId && apiEnabled ? `<button type="button" class="btn-block-save btn-show-latest" data-show-latest="${escapeHtml(key)}">最新の評価を表示</button>` : ""}
+              <button type="button" class="btn-block-save btn-item-save" data-save-item="${escapeHtml(key)}"${saveInProgress ? " disabled" : ""}>${saveInProgress ? "保存中…" : "保存"}</button>
+            </div>
           </div>
         </div>
       `;
@@ -2553,9 +2573,15 @@
     let saveInProgress = false;
 
     function setSaveButtonBusy(busy) {
-      if (!saveAllBtn) return;
-      saveAllBtn.disabled = busy;
-      saveAllBtn.textContent = busy ? "保存中…" : "すべてを保存する";
+      if (saveAllBtn) {
+        saveAllBtn.disabled = busy;
+        saveAllBtn.textContent = busy ? "保存中…" : "すべてを保存する";
+      }
+      // 各項目の「保存」ボタンも同じ保存処理を使う（画面内の未保存の変更をまとめて保存）
+      itemsEl.querySelectorAll("[data-save-item]").forEach(b => {
+        b.disabled = busy;
+        b.textContent = busy ? "保存中…" : "保存";
+      });
     }
 
     /** 自分が保存した欄は、表示中の「保存済みの最新の評価」にも反映し、競合の表示を消す */
@@ -2657,7 +2683,7 @@
           } catch (err) {
             // 失敗しても入力内容は画面と assessments にそのまま残る（baseline も更新しないので再試行できる）
             showToast(
-              `保存に失敗しました（${shortError(err)}）。入力内容は画面に残っています。もう一度「すべてを保存する」を押してください。`,
+              `保存に失敗しました（${shortError(err)}）。入力内容は画面に残っています。もう一度「保存」を押してください。`,
               "error",
               true
             );
@@ -2886,10 +2912,23 @@
         btn.disabled = true;
         btn.textContent = "取得中…";
       }
+      const btnTopBefore = btn ? btn.getBoundingClientRect().top : null;
       try {
         const res = await getAssessment(roomId);
         roomMeta = res.room || roomMeta;
         applyLatestForItem(key, res.assessments?.[key] || {}, latestByKey[key]?.conflictRowKeys);
+        // 押したボタン（入力欄のすぐ下）が画面上で動かないようにする
+        const block = blockForKey(key);
+        const nowBtn = btn && btn.isConnected ? btn : block?.querySelector("[data-show-latest]");
+        if (nowBtn) {
+          nowBtn.disabled = false;
+          nowBtn.textContent = "最新の評価を表示";
+          if (btnTopBefore !== null) {
+            const diff = nowBtn.getBoundingClientRect().top - btnTopBefore;
+            if (Math.abs(diff) > 1) window.scrollBy(0, diff);
+          }
+        }
+        showToast("最新の評価を表示しました（この項目の「評価の比較」欄に、保存済みの内容を表示しています）");
       } catch (err) {
         showToast(`最新の評価を取得できませんでした（${shortError(err)}）。もう一度お試しください。`, "error");
         if (btn && btn.isConnected) {
@@ -2900,6 +2939,12 @@
     }
 
     itemsEl.addEventListener("click", e => {
+      const saveBtn = e.target.closest("[data-save-item]");
+      if (saveBtn) {
+        if (!roomId) localStorage.setItem(USER_NAME_KEY, userNameInput.value.trim());
+        saveAllAssessments();
+        return;
+      }
       const btn = e.target.closest("[data-show-latest]");
       if (!btn) return;
       showLatestForItem(btn.dataset.showLatest, btn);
